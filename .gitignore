@@ -1,0 +1,13 @@
+config.env
+*.env
+!config.env.example
+last-run.json
+run.lock
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
+_metadata/
+*.pem
+*.key
+*_ed25519*

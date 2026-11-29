@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>B站每日经验一键助手</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <img src="icons/icon48.png" alt="Logo" class="brand-icon">
+        <div class="brand-text">
+          <h1>B站每日经验助手</h1>
+          <span class="subtitle">最高 65 EXP / 天</span>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="refreshBtn" class="icon-btn" type="button" title="刷新状态">↻</button>
+        <a id="openBiliLink" class="icon-btn" href="https://www.bilibili.com" target="_blank" rel="noopener noreferrer" title="打开哔哩哔哩">↗</a>
+      </div>
+    </header>
+
+    <section id="loggedOutCard" class="card logged-out hidden">
+      <p class="logged-out-title">尚未登录哔哩哔哩</p>
+      <p class="logged-out-desc">请先在当前浏览器中登录 B 站网页版，再回来一键获取每日经验。</p>
+      <button id="loginBtn" class="btn btn-secondary" type="button">前往登录 bilibili.com</button>
+    </section>
+
+    <section id="accountCard" class="card account-card hidden">
+      <div class="account-row">
+        <img id="userAvatar" class="avatar" src="icons/icon48.png" alt="头像">
+        <div class="account-meta">
+          <div class="name-line">
+            <span id="userName" class="username">--</span>
+            <span id="userLevel" class="level-pill">Lv.0</span>
+          </div>
+          <div class="coin-line">
+            <span>硬币余额：<strong id="userCoins">0</strong></span>
+            <span id="estimateText" class="estimate-text"></span>
+          </div>
+        </div>
+      </div>
+      <div class="exp-bar-wrap">
+        <div class="exp-bar-header">
+          <span>升级进度</span>
+          <span id="expProgressText">0 / 0</span>
+        </div>
+        <div class="progress-track">
+          <div id="expProgressBar" class="progress-fill"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card tasks-card">
+      <div class="card-header">
+        <h2>今日经验任务</h2>
+        <span id="todayExpBadge" class="exp-badge">0 / 65 EXP</span>
+      </div>
+      <ul class="task-list">
+        <li class="task-item">
+          <div class="task-name">每日登录 <span class="task-bonus">+5</span></div>
+          <span id="taskLoginStatus" class="status-pill pending">待获取</span>
+        </li>
+        <li class="task-item">
+          <div class="task-name">观看视频 <span class="task-bonus">+5</span></div>
+          <span id="taskWatchStatus" class="status-pill pending">待完成</span>
+        </li>
+        <li class="task-item">
+          <div class="task-name">分享视频 <span class="task-bonus">+5</span></div>
+          <span id="taskShareStatus" class="status-pill pending">待完成</span>
+        </li>
+        <li class="task-item">
+          <div class="task-name">每日投币 <span class="task-bonus">+10/币</span></div>
+          <span id="taskCoinStatus" class="status-pill pending">0 / 50</span>
+        </li>
+      </ul>
+    </section>
+
+    <div class="cta-wrap">
+      <button id="runBtn" class="btn btn-primary" type="button">
+        <span id="runBtnSpinner" class="spinner hidden"></span>
+        <span id="runBtnText">一键获取今日经验</span>
+      </button>
+    </div>
+
+    <details class="card settings-card">
+      <summary class="settings-summary">
+        <span>任务设置</span>
+        <span id="saveToast" class="save-toast hidden">已保存</span>
+      </summary>
+      <div class="settings-body">
+        <label class="check-row">
+          <input id="enableWatch" type="checkbox">
+          <span>自动观看视频 (+5 EXP，默认关闭)</span>
+        </label>
+        <label class="check-row">
+          <input id="enableShare" type="checkbox">
+          <span>自动分享视频 (+5 EXP)</span>
+        </label>
+        <label class="check-row">
+          <input id="enableCoin" type="checkbox">
+          <span>自动投币 (+10 EXP/币)</span>
+        </label>
+        <div class="input-grid">
+          <label class="field">
+            <span>每日目标投币 (0-5)</span>
+            <input id="targetCoins" type="number" min="0" max="5" step="1">
+          </label>
+          <label class="field">
+            <span>保留硬币底线</span>
+            <input id="reserveCoins" type="number" min="0" step="1">
+          </label>
+        </div>
+        <label class="check-row">
+          <input id="coinWithLike" type="checkbox">
+          <span>投币时顺便点赞</span>
+        </label>
+        <label class="check-row">
+          <input id="autoRunDaily" type="checkbox">
+          <span>浏览器启动/每小时自动检查一次</span>
+        </label>
+        <label class="field">
+          <span>优先投币 BV 号或链接（可选，支持逗号或换行分隔）</span>
+          <textarea id="customBvids" rows="2" placeholder="留空则从热门视频中自动选择（跳过自己投稿）"></textarea>
+        </label>
+      </div>
+    </details>
+
+    <section class="card logs-card">
+      <div class="card-header">
+        <h2>执行日志</h2>
+        <button id="clearLogsBtn" class="text-btn" type="button">清空日志</button>
+      </div>
+      <div id="logList" class="log-list">
+        <div class="log-empty">暂无记录，点击上方按钮开始执行。</div>
+      </div>
+    </section>
+  </div>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

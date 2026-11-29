@@ -1,0 +1,24 @@
+[Unit]
+Description=Bilibili daily EXP collector
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=2h
+StartLimitBurst=2
+
+[Service]
+Type=oneshot
+User=bilibili-daily-exp
+Group=bilibili-daily-exp
+ExecStart=/usr/bin/python3 /opt/bilibili-daily-exp/bili_exp.py --config /var/lib/bilibili-daily-exp/config.env --state-dir /var/lib/bilibili-daily-exp
+Restart=on-failure
+RestartSec=30min
+RestartPreventExitStatus=77 78
+TimeoutStartSec=5min
+MemoryMax=128M
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/bilibili-daily-exp
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

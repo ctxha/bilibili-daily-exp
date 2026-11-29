@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Bilibili daily EXP collector every morning at 08:23 China time
+
+[Timer]
+OnCalendar=*-*-* 08:23:00 Asia/Shanghai
+RandomizedDelaySec=10min
+Persistent=yes
+Unit=bilibili-daily-exp.service
+
+[Install]
+WantedBy=timers.target

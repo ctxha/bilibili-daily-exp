@@ -1,0 +1,42 @@
+{
+  "manifest_version": 3,
+  "name": "B站每日经验一键助手",
+  "version": "1.0.0",
+  "description": "一键查询并完成哔哩哔哩每日登录、观看、分享与投币经验任务（最高 65 经验/天）。",
+  "permissions": [
+    "cookies",
+    "storage",
+    "declarativeNetRequest",
+    "alarms"
+  ],
+  "host_permissions": [
+    "https://*.bilibili.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "B站每日经验一键助手",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "bili_headers",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
+  }
+}
