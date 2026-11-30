@@ -6,7 +6,17 @@
 - **资源占用**：平时 **0 MB** 内存，每天跑完即退出（`MemoryMax=128M`，运行仅约数秒）
 - **定时计划**：每天 `08:23 Asia/Shanghai`（随机偏移 0–10 分钟）自动执行
 
-## 1. 获取 B 站 Cookie
+## 1. 获取 B 站登录凭证（推荐扫码，支持自动续期）
+
+**方式一（推荐）：在服务器直接扫码生成独立长效会话（约 180 天有效期 + 自动续期）**
+
+```bash
+sudo -u bilibili-daily-exp /usr/bin/python3 /opt/bilibili-daily-exp/bili_exp.py --config /var/lib/bilibili-daily-exp/config.env --login
+```
+
+运行后会输出 `QR_URL=...`，用手机 B 站 App 扫码确认即可自动写入 `BILI_COOKIE` 与 `REFRESH_TOKEN`。独立会话不会因电脑浏览器退出或轮换而失效。
+
+**方式二：手动从浏览器复制 Cookie**
 
 1. 在浏览器登录 [bilibili.com](https://www.bilibili.com/)。
 2. 按 `F12` 打开开发者工具 → **Application（应用程序）** → **Cookies** → `https://www.bilibili.com`。

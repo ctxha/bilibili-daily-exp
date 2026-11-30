@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import gzip
+import hashlib
+import http.cookiejar
 import json
 import math
 import os
@@ -26,8 +29,16 @@ except ImportError:  # Windows
     fcntl = None  # type: ignore[assignment]
 
 API_BASE = "https://api.bilibili.com"
+PASSPORT_BASE = "https://passport.bilibili.com"
 EXIT_CONFIG = 78
 BVID_RE = re.compile(r"BV[0-9A-Za-z]{10}")
+REFRESH_CSRF_RE = re.compile(r'<div[^>]*id=["\']1-name["\'][^>]*>([^<]+)</div>')
+CORRESPOND_JWK_N = (
+    "y4HdjgJHBlbaBN04VERG4qNBIFHP6a3GozCl75AihQloSWCXC5HDNgyinEnhaQ_4"
+    "-gaMud_GF50elYXLlCToR9se9Z8z433U3KjM-3Yx7ptKkmQNAMggQwAVKgq3zYAo"
+    "idNEWuxpkY_mAitTSRLnsJW-NCTa0bqBFF6Wm1MxgfE"
+)
+CORRESPOND_JWK_E = "AQAB"
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -89,6 +100,64 @@ def extract_cookie_value(cookie_header: str, name: str) -> str:
     return ""
 
 
+def merge_cookie_header(existing_cookie: str, updates: dict[str, str]) -> str:
+    """Merge updated cookie key/value pairs into an existing Cookie header string."""
+    order: list[str] = []
+    jar: dict[str, str] = {}
+    for part in (existing_cookie or "").split(";"):
+        piece = part.strip()
+        if not piece or "=" not in piece:
+            continue
+        k, v = piece.split("=", 1)
+        key = k.strip()
+        if key not in jar:
+            order.append(key)
+        jar[key] = v.strip()
+    for k, v in updates.items():
+        if not v:
+            continue
+        if k not in jar:
+            order.append(k)
+        jar[k] = v
+    return "; ".join(f"{k}={jar[k]}" for k in order if jar.get(k))
+
+
+def _mgf1_sha256(seed: bytes, mask_len: int) -> bytes:
+    out = bytearray()
+    counter = 0
+    while len(out) < mask_len:
+        out.extend(hashlib.sha256(seed + counter.to_bytes(4, "big")).digest())
+        counter += 1
+    return bytes(out[:mask_len])
+
+
+def generate_correspond_path(timestamp_ms: int) -> str:
+    """Generate Bilibili CorrespondPath using pure-Python RSA-OAEP-SHA256."""
+    n_bytes = base64.urlsafe_b64decode(CORRESPOND_JWK_N + "===")
+    e_bytes = base64.urlsafe_b64decode(CORRESPOND_JWK_E + "===")
+    k = len(n_bytes)
+    n_int = int.from_bytes(n_bytes, "big")
+    e_int = int.from_bytes(e_bytes, "big")
+
+    msg = f"refresh_{int(timestamp_ms)}".encode("utf-8")
+    h_len = 32
+    if len(msg) > k - 2 * h_len - 2:
+        raise ValueError("Message too long for RSA-OAEP key size")
+
+    l_hash = hashlib.sha256(b"").digest()
+    ps = b"\x00" * (k - len(msg) - 2 * h_len - 2)
+    db = l_hash + ps + b"\x01" + msg
+    seed = os.urandom(h_len)
+    db_mask = _mgf1_sha256(seed, k - h_len - 1)
+    masked_db = bytes(a ^ b for a, b in zip(db, db_mask))
+    seed_mask = _mgf1_sha256(masked_db, h_len)
+    masked_seed = bytes(a ^ b for a, b in zip(seed, seed_mask))
+    em = b"\x00" + masked_seed + masked_db
+    m = int.from_bytes(em, "big")
+    c = pow(m, e_int, n_int)
+    return c.to_bytes(k, "big").hex()
+
+
 def load_env_file(path: Path) -> dict[str, str]:
     """Parse a simple KEY=VALUE env file without external dependencies."""
     values: dict[str, str] = {}
@@ -108,10 +177,44 @@ def load_env_file(path: Path) -> dict[str, str]:
     return values
 
 
+def update_env_file(path: Path, updates: dict[str, str]) -> None:
+    """Atomically update KEY=VALUE entries in an env file while preserving comments and permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+    remaining = dict(updates)
+    new_lines: list[str] = []
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key = stripped.split("=", 1)[0].strip()
+            if key in remaining:
+                new_lines.append(f"{key}={remaining.pop(key)}")
+                continue
+        new_lines.append(line)
+
+    for key, value in remaining.items():
+        new_lines.append(f"{key}={value}")
+
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    tmp_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp_path, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp_path, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 @dataclass
 class Config:
     cookie: str
     csrf: str
+    refresh_token: str = ""
+    config_path: Path | None = None
     enable_watch: bool = True
     enable_share: bool = True
     enable_coin: bool = True
@@ -124,18 +227,22 @@ class Config:
     user_agent: str = DEFAULT_USER_AGENT
 
 
+def resolve_config_path(config_path: str | None = None, environ: dict[str, str] | None = None) -> Path | None:
+    env_map = dict(os.environ if environ is None else environ)
+    if config_path:
+        return Path(config_path)
+    if env_map.get("BILI_CONFIG"):
+        return Path(env_map["BILI_CONFIG"])
+    default_file = Path(__file__).resolve().parent / "config.env"
+    if default_file.is_file():
+        return default_file
+    return None
+
+
 def load_config(config_path: str | None = None, environ: dict[str, str] | None = None) -> Config:
     """Load config from env file and process environment variables."""
     env_map = dict(os.environ if environ is None else environ)
-    candidate_path: Path | None = None
-    if config_path:
-        candidate_path = Path(config_path)
-    elif env_map.get("BILI_CONFIG"):
-        candidate_path = Path(env_map["BILI_CONFIG"])
-    else:
-        default_file = Path(__file__).resolve().parent / "config.env"
-        if default_file.is_file():
-            candidate_path = default_file
+    candidate_path = resolve_config_path(config_path, env_map)
 
     merged: dict[str, str] = {}
     if candidate_path is not None:
@@ -168,6 +275,8 @@ def load_config(config_path: str | None = None, environ: dict[str, str] | None =
     return Config(
         cookie=cookie,
         csrf=csrf,
+        refresh_token=merged.get("REFRESH_TOKEN", "").strip() or merged.get("AC_TIME_VALUE", "").strip(),
+        config_path=candidate_path,
         enable_watch=parse_bool(merged.get("ENABLE_WATCH"), True),
         enable_share=parse_bool(merged.get("ENABLE_SHARE"), True),
         enable_coin=parse_bool(merged.get("ENABLE_COIN"), True),
@@ -187,9 +296,13 @@ def default_http_request(
     headers: dict[str, str] | None = None,
     data: bytes | None = None,
     timeout: int = 15,
+    cookie_jar: http.cookiejar.CookieJar | None = None,
 ) -> tuple[int, str]:
     """Perform a direct HTTP request without proxy using Python standard library only."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    handlers: list[Any] = [urllib.request.ProxyHandler({})]
+    if cookie_jar is not None:
+        handlers.append(urllib.request.HTTPCookieProcessor(cookie_jar))
+    opener = urllib.request.build_opener(*handlers)
     req = urllib.request.Request(url, data=data, method=method)
     for k, v in (headers or {}).items():
         req.add_header(k, v)
@@ -559,6 +672,130 @@ class BiliExpRunner:
         except Exception as err:
             self.log("warn", f"Webhook 通知发送失败: {err}")
 
+    def _persist_credentials(self, cookie_updates: dict[str, str], refresh_token: str) -> None:
+        new_cookie = merge_cookie_header(self.config.cookie, cookie_updates)
+        new_csrf = cookie_updates.get("bili_jct") or extract_cookie_value(new_cookie, "bili_jct") or self.config.csrf
+        self.config.cookie = new_cookie
+        self.config.csrf = new_csrf
+        if refresh_token:
+            self.config.refresh_token = refresh_token
+
+        if self.config.config_path is not None:
+            env_updates: dict[str, str] = {"BILI_COOKIE": new_cookie}
+            if refresh_token:
+                env_updates["REFRESH_TOKEN"] = refresh_token
+            existing_env = load_env_file(self.config.config_path)
+            if existing_env.get("SESSDATA"):
+                env_updates["SESSDATA"] = extract_cookie_value(new_cookie, "SESSDATA")
+            if existing_env.get("BILI_JCT"):
+                env_updates["BILI_JCT"] = new_csrf
+            if existing_env.get("DEDEUSERID"):
+                env_updates["DEDEUSERID"] = extract_cookie_value(new_cookie, "DedeUserID")
+            update_env_file(self.config.config_path, env_updates)
+
+    def check_and_refresh_cookie(self) -> bool:
+        """Check Bilibili cookie freshness and auto-refresh via CorrespondPath if needed."""
+        if not self.config.refresh_token or not self.config.csrf:
+            return False
+        try:
+            info_res = self.bili_request(
+                f"{PASSPORT_BASE}/x/passport-login/web/cookie/info?csrf={urllib.parse.quote(self.config.csrf)}"
+            )
+        except Exception as err:
+            self.log("warn", f"检查 Cookie 刷新状态失败: {err}")
+            return False
+
+        if info_res.get("code") != 0:
+            return False
+        info_data = info_res.get("data") or {}
+        if not info_data.get("refresh"):
+            return False
+
+        ts_ms = int(info_data.get("timestamp") or int(time.time() * 1000))
+        self.log("info", "检测到 B 站要求刷新 Cookie，正在执行自动续期...")
+        try:
+            correspond_path = generate_correspond_path(ts_ms)
+            status, html = self.http_fn(
+                f"https://www.bilibili.com/correspond/1/{correspond_path}",
+                method="GET",
+                headers=self._base_headers(),
+                data=None,
+            )
+            if status < 200 or status >= 300:
+                self.log("warn", f"获取 correspond 页面失败 (HTTP {status})。")
+                return False
+            match = REFRESH_CSRF_RE.search(html)
+            if not match:
+                self.log("warn", "未能从 correspond 页面解析出 refresh_csrf。")
+                return False
+            refresh_csrf = match.group(1).strip()
+
+            jar = http.cookiejar.CookieJar()
+            refresh_body = urllib.parse.urlencode(
+                {
+                    "csrf": self.config.csrf,
+                    "refresh_csrf": refresh_csrf,
+                    "source": "main_web",
+                    "refresh_token": self.config.refresh_token,
+                }
+            ).encode("utf-8")
+            refresh_headers = {
+                **self._base_headers(),
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            }
+            if self.http_fn is default_http_request:
+                r_status, r_text = default_http_request(
+                    f"{PASSPORT_BASE}/x/passport-login/web/cookie/refresh",
+                    method="POST",
+                    headers=refresh_headers,
+                    data=refresh_body,
+                    cookie_jar=jar,
+                )
+            else:
+                r_status, r_text = self.http_fn(
+                    f"{PASSPORT_BASE}/x/passport-login/web/cookie/refresh",
+                    method="POST",
+                    headers=refresh_headers,
+                    data=refresh_body,
+                )
+
+            if r_status < 200 or r_status >= 300:
+                self.log("warn", f"Cookie 刷新请求失败 (HTTP {r_status})。")
+                return False
+            r_json = json.loads(r_text)
+            if r_json.get("code") != 0:
+                self.log("warn", f"Cookie 刷新返回异常 ({r_json.get('code')}): {r_json.get('message')}")
+                return False
+
+            r_data = r_json.get("data") or {}
+            old_refresh_token = self.config.refresh_token
+            new_refresh_token = str(r_data.get("refresh_token") or "")
+            cookie_updates = {c.name: c.value for c in jar if c.value}
+            if isinstance(r_data.get("cookies"), dict):
+                for k, v in r_data["cookies"].items():
+                    if v:
+                        cookie_updates[str(k)] = str(v)
+
+            if not cookie_updates.get("SESSDATA") or not new_refresh_token:
+                self.log("warn", "Cookie 刷新响应缺少新 SESSDATA 或 refresh_token。")
+                return False
+
+            self._persist_credentials(cookie_updates, new_refresh_token)
+            try:
+                self.bili_request(
+                    f"{PASSPORT_BASE}/x/passport-login/web/confirm/refresh",
+                    method="POST",
+                    form={"csrf": self.config.csrf, "refresh_token": old_refresh_token},
+                )
+            except Exception as err:
+                self.log("warn", f"确认 Cookie 刷新状态失败（新凭证已保存）: {err}")
+
+            self.log("success", "Cookie 自动续期成功并已回写配置文件。")
+            return True
+        except Exception as err:
+            self.log("warn", f"Cookie 自动续期过程异常: {err}")
+            return False
+
     def _persist_state(
         self,
         exit_code: int,
@@ -615,12 +852,21 @@ class BiliExpRunner:
             return 1
 
         if not initial.get("is_login"):
-            msg = "Cookie 已失效或未登录，请重新从浏览器复制 SESSDATA 与 bili_jct。"
+            diag = initial.get("diagnostics") or {}
+            nav_code = diag.get("nav_code")
+            nav_msg = diag.get("nav_message") or "未登录"
+            msg = (
+                f"Cookie 已失效或未登录 (code={nav_code}: {nav_msg})。"
+                "请运行 --login 扫码重新获取带自动续期的独立会话，或更新 config.env 中的 SESSDATA 与 bili_jct。"
+            )
             self.log("error", msg)
             if not status_only:
                 self.send_notification("B站每日经验助手 - 登录失效", msg)
             self._persist_state(EXIT_CONFIG, status_only, is_login=False, summary=msg)
             return EXIT_CONFIG
+
+        if not status_only and self.config.refresh_token:
+            self.check_and_refresh_cookie()
 
         user = initial["user"]
         reward = initial["reward"]
@@ -945,13 +1191,122 @@ class BiliExpRunner:
         return 0
 
 
+def login_with_qrcode(config_path: str | None = None, qr_json_out: str | None = None, timeout_sec: int = 180) -> int:
+    """Interactive Bilibili Web QR login that saves an independent session + refresh_token."""
+    resolved_path = resolve_config_path(config_path)
+    if resolved_path is None:
+        resolved_path = Path(__file__).resolve().parent / "config.env"
+
+    jar = http.cookiejar.CookieJar()
+    headers = {
+        "User-Agent": DEFAULT_USER_AGENT,
+        "Referer": "https://www.bilibili.com/",
+        "Origin": "https://www.bilibili.com",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+    }
+
+    # Seed device cookies like buvid3/buvid4 from homepage
+    try:
+        default_http_request("https://www.bilibili.com/", headers=headers, cookie_jar=jar)
+    except Exception:
+        pass
+
+    status, gen_text = default_http_request(
+        f"{PASSPORT_BASE}/x/passport-login/web/qrcode/generate",
+        headers=headers,
+        cookie_jar=jar,
+    )
+    if status < 200 or status >= 300:
+        print(f"[ERROR] 生成登录二维码失败 (HTTP {status})", file=sys.stderr)
+        return 1
+    gen_json = json.loads(gen_text)
+    if gen_json.get("code") != 0:
+        print(f"[ERROR] 生成登录二维码失败: {gen_json}", file=sys.stderr)
+        return 1
+
+    qr_data = gen_json.get("data") or {}
+    qr_url = str(qr_data.get("url") or "")
+    qrcode_key = str(qr_data.get("qrcode_key") or "")
+    if not qr_url or not qrcode_key:
+        print("[ERROR] 二维码响应缺少 url 或 qrcode_key", file=sys.stderr)
+        return 1
+
+    if qr_json_out:
+        Path(qr_json_out).write_text(
+            json.dumps({"url": qr_url, "qrcode_key": qrcode_key}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    print(f"QR_URL={qr_url}", flush=True)
+    print("请使用手机 B 站 App 扫描上述链接对应的二维码并确认登录（有效期 3 分钟）...", flush=True)
+
+    deadline = time.time() + max(30, timeout_sec)
+    last_code: int | None = None
+    while time.time() < deadline:
+        poll_url = f"{PASSPORT_BASE}/x/passport-login/web/qrcode/poll?qrcode_key={urllib.parse.quote(qrcode_key)}"
+        p_status, p_text = default_http_request(poll_url, headers=headers, cookie_jar=jar)
+        if p_status < 200 or p_status >= 300:
+            time.sleep(2)
+            continue
+        p_json = json.loads(p_text)
+        p_data = p_json.get("data") or {}
+        code = int(p_data.get("code") or -1)
+        if code != last_code:
+            if code == 86101:
+                print("[INFO] 等待扫码...", flush=True)
+            elif code == 86090:
+                print("[INFO] 已扫码，请在手机上点击确认登录...", flush=True)
+            last_code = code
+
+        if code == 86038:
+            print("[ERROR] 二维码已失效，请重新运行 --login。", file=sys.stderr)
+            return 1
+
+        if code == 0:
+            refresh_token = str(p_data.get("refresh_token") or "")
+            target_url = str(p_data.get("url") or "")
+            if target_url:
+                try:
+                    default_http_request(target_url, headers=headers, cookie_jar=jar)
+                except Exception:
+                    pass
+
+            cookies = {c.name: c.value for c in jar if c.value}
+            if target_url and (not cookies.get("SESSDATA") or not cookies.get("bili_jct")):
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(target_url).query)
+                for key in ("SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "sid"):
+                    if key in qs and qs[key]:
+                        cookies[key] = qs[key][0]
+
+            if not cookies.get("SESSDATA") or not cookies.get("bili_jct"):
+                print("[ERROR] 扫码成功但未获取到 SESSDATA 或 bili_jct。", file=sys.stderr)
+                return 1
+
+            existing_cfg = load_config(str(resolved_path))
+            runner = BiliExpRunner(existing_cfg)
+            runner.config.config_path = resolved_path
+            runner._persist_credentials(cookies, refresh_token)
+            print(f"[SUCCESS] 登录成功！独立长效会话与 REFRESH_TOKEN 已保存至 {resolved_path}", flush=True)
+            return 0
+
+        time.sleep(2)
+
+    print("[ERROR] 等待扫码超时。", file=sys.stderr)
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="B站每日经验自动化脚本（零依赖）")
     parser.add_argument("--config", help="config.env 配置文件路径")
     parser.add_argument("--state-dir", help="状态目录路径（存放 run.lock 与 last-run.json）")
     parser.add_argument("--status", action="store_true", help="仅查询当前账号与今日经验进度（不执行任务）")
+    parser.add_argument("--login", action="store_true", help="通过手机 App 扫码获取独立长效 Cookie 与 refresh_token")
+    parser.add_argument("--qr-json-out", help="配合 --login 使用，将生成的二维码链接写入指定 JSON 文件")
     parser.add_argument("--no-delay", action="store_true", help="跳过 RANDOM_DELAY_MAX 随机等待")
     args = parser.parse_args(argv)
+
+    if args.login:
+        return login_with_qrcode(config_path=args.config, qr_json_out=args.qr_json_out)
 
     config = load_config(args.config)
     if not args.status and not args.no_delay and config.random_delay_max > 0:
