@@ -1250,7 +1250,8 @@ def login_with_qrcode(config_path: str | None = None, qr_json_out: str | None = 
             continue
         p_json = json.loads(p_text)
         p_data = p_json.get("data") or {}
-        code = int(p_data.get("code") or -1)
+        raw_code = p_data.get("code")
+        code = int(raw_code) if raw_code is not None else -1
         if code != last_code:
             if code == 86101:
                 print("[INFO] 等待扫码...", flush=True)
